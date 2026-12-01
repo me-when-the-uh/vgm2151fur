@@ -1,37 +1,38 @@
 # vgm2151fur
 
-Converts arcade and console VGM/VGZ rips into Furnace Tracker modules.
-Supported chips:
-- Yamaha: YM2151, YM2203, YM2612, YM2610/YM2610B, YM2608, YM2413, YM3526, YM3812, YMF262, Y8950, YMF278B, YMZ280B, YMW258-F (MultiPCM) and YM2149.
-- General Instrument: AY-3-8910.
-- Konami: VRC7, K007232, K053260, K054539, SCC/SCC+ and the K005289 (Bubble System WSG).
-- Atari: POKEY and Lynx/Mikey.
-- Seta: X1-010.
-- Capcom: QSound.
-- Bandai: WonderSwan.
-- Philips: SAA1099.
-- Texas Instruments: SN76489 and T6W28.
-- NEC: uPD7759 (stand-alone phrase ROMs and slave streams).
-- Sega: SegaPCM and 32X PWM.
-- Nintendo: NES APU (2A03), Famicom Disk System, Game Boy DMG, Virtual Boy VSU and Hudson HuC6280 (PC Engine).
-- OKI: MSM5205, MSM5232, MSM6295 and MSM6258.
-- Namco: C140, C219 and C352. For C352, you'll need to use the build of the fork of Furnace in this repository, located in `./furnace-c352/furnace-c352.7z`, or [build it from source](https://github.com/me-when-the-uh/furnace-ports).
-- Irem: GA20.
-- Ensoniq: ES5503.
-- Ricoh: RF5C68 and RF5C164.
+Converts arcade and console VGM/VGZ rips into Furnace Tracker modules. A spiritual and functional successor to the [vgm2fur](https://github.com/std282/vgm2fur) project that focused only on the Sega Genesis sound chips.
 
-A log that mixes several chip families is written as one module when the combination is supported. `docs/merged-logs.md` lists the rules. A clock field's dual bit keeps both chip instances, even when one never sounds a note; T6W28 is the exception, since its two bits describe one stereo chip.
+Pretty much the whole VGM spec is supported. In particular, the converter supports these chips:
+- Yamaha: YM2151, YM2203, YM2612, YM2610/YM2610B, YM2608, YM2413, YM3526, YM3812, YMF262, Y8950, YMF278B, YMZ280B, YMW258-F (MultiPCM) and YM2149
+- General Instrument: AY-3-8910
+- Konami: VRC7, K007232, K053260, K054539, SCC/SCC+ and the K005289 (Bubble System WSG)
+- Atari: POKEY and Lynx/Mikey
+- Seta: X1-010
+- Capcom: QSound
+- Bandai: WonderSwan
+- Philips: SAA1099
+- Texas Instruments: SN76489 and T6W28
+- NEC: uPD7759 (stand-alone phrase ROMs and slave streams
+- Sega: SegaPCM and 32X PWM
+- Nintendo: NES APU (2A03), Famicom Disk System, Game Boy DMG, Virtual Boy VSU and Hudson HuC6280 (PC Engine)
+- OKI: MSM5205, MSM5232, MSM6295 and MSM6258
+- Namco: C140, C219 and C352. For C352, you'll need to use the build of the fork of Furnace in this repository, located in `./furnace-c352/furnace-c352.7z`, or [build it from source](https://github.com/me-when-the-uh/furnace-ports)
+- Irem: GA20
+- Ensoniq: ES5503
+- Ricoh: RF5C68 and RF5C164
 
-It runs on Windows and Linux with Python 3.11 or newer.
+A log that mixes several chip families is written as one module when the combination is supported.
+
+It runs on Windows, Linux and potentially macOS as well, with Python 3.11 or newer.
 
 ## Feeling Rusty?
 
-[vgm2151fur-rs](https://github.com/djtuBIG-MaliceX/vgm2151fur-rs)
+Rust fork - [vgm2151fur-rs](https://github.com/djtuBIG-MaliceX/vgm2151fur-rs)
 
 ## Requirements
 
 - Python 3.11 or newer
-- Furnace, for the volume fit and the `render`, `compare`, and `--verify` checks. Put a Furnace build in `furnace/` next to the project, or set `VGM2151FUR_FURNACE` to the executable. Any build works: the tools run it with `-console`. The normal release also includes a console build (`furnace-...-win64-console.zip`) if you want one, but you don't need it. Without Furnace, `convert --no-normalize` still writes modules, just without the level fit.
+- Furnace, for the volume fit and the `render`, `compare`, and `--verify` checks. Put a Furnace build in `furnace/` next to the project, or set `VGM2151FUR_FURNACE` to the executable. Any build works - the tools run it with `-console`. The normal release also includes a console build (`furnace-...-win64-console.zip`) if you want one, but you don't need it. Without Furnace, `convert --no-normalize` still writes modules, just without the level fit.
 
 ## Quick start
 
@@ -106,7 +107,9 @@ Project state and workflow are in `docs/portable-context.md` and `docs/implement
 Open follow-ups are tracked in [TODO.md](./TODO.md).
 
 ## Known limits
-
+<details>
+<summary>mucho texto</summary>
+ 
 - The FM models cover the OPM/OPN/OPL register sets the drivers use, with details in the linked chip notes.
   - YM2608 channel-3 Ext, rhythm and delta-T ADPCM-B convert, but CSM timer key-ons are not synthesized.
   - YM2203 channel-3 3-slot chords reduce to one operator, CSM timer key-ons are not synthesized and LFO writes are skipped.
@@ -198,3 +201,4 @@ Open follow-ups are tracked in [TODO.md](./TODO.md).
   - A voice keyed with pan 0 is written silent and raised when its pan moves.
 - Chip volumes above unity only exist in INF2 files.
 - Patterns use a whole 8/4 or 16/4 phrase up to Furnace's 256-row limit, and very fine pitch motion is approximated with per-row ramps.
+<details>
