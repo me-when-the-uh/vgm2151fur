@@ -446,6 +446,16 @@ def collect_ym2608_delta_t(
         st = state(w.chip_id)
         st.write(reg, val)
         hit = active.get(w.chip_id)
+        if (
+            hit is not None and r in (0x09, 0x0A)
+            and st.b_freq == 0
+            and w.sample - hit.sample_time > 64
+            and not follows(wi, w.chip_id, 0x0A, w.sample, 9)
+        ):
+            # Delta-N 0 stops the decoder from stepping: the driver's mute.
+            hit.end_time = w.sample
+            active.pop(w.chip_id, None)
+            continue
         if hit is not None:
             dt = w.sample - hit.sample_time
             if 0 <= dt <= 64:
@@ -514,6 +524,9 @@ def collect_ym2608_delta_t(
     for hit in active.values():
         if not hit.end_time:
             hit.end_time = end
+
+    # A key-on left at delta-N 0 never steps the decoder, so it is silent.
+    hits = [hit for hit in hits if hit.rate]
 
     # A pan of 0 silences the voice, but Furnace's panning command reads 0 as
     # center. A mute that never returns ends the note where it was written, so

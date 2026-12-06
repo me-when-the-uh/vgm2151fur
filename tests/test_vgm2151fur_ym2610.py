@@ -332,6 +332,48 @@ class TestYm2610Adpcm(unittest.TestCase):
         self.assertEqual(samples["b"]["matched"], 1)
         self.assertEqual(samples["b"]["data"], 0)
 
+    def test_zero_delta_n_ends_the_note(self):
+        # "Magical Drop 3" stops ADPCM-B by zeroing both delta-N bytes after
+        # the level write. The voice freezes there, so the note has to end
+        # instead of carrying a zero rate into the pitch-step maths.
+        rom = bytes(i & 0xFF for i in range(1024))
+        writes = [
+            ChipWrite(2000, "ym2610", 0, 0x12, 0x02),
+            ChipWrite(2000, "ym2610", 0, 0x13, 0x00),
+            ChipWrite(2000, "ym2610", 0, 0x14, 0x03),
+            ChipWrite(2000, "ym2610", 0, 0x15, 0x00),
+            ChipWrite(2000, "ym2610", 0, 0x11, 0xC0),
+            ChipWrite(2000, "ym2610", 0, 0x1B, 0x80),
+            ChipWrite(2000, "ym2610", 0, 0x19, 0x00),
+            ChipWrite(2000, "ym2610", 0, 0x1A, 0x80),
+            ChipWrite(2000, "ym2610", 0, 0x10, 0x80),
+            ChipWrite(3000, "ym2610", 0, 0x19, 0x00),
+            ChipWrite(3002, "ym2610", 0, 0x1A, 0x00),
+        ]
+        _a, b, _w = collect_ym2610_adpcm(_vgm(writes, rom), rom)
+        self.assertEqual(len(b), 1)
+        hit = b[0].hits[0]
+        self.assertEqual(hit.end_time, 3002)
+        self.assertEqual(hit.rate_pts, [])
+        self.assertEqual(_adpcm_b_motion(hit)[0], ())
+
+    def test_zero_rate_key_on_is_dropped(self):
+        # A key-on with delta-N still 0 never steps the decoder: it is silent
+        # and has no pitch to export.
+        rom = bytes(i & 0xFF for i in range(1024))
+        writes = [
+            ChipWrite(2000, "ym2610", 0, 0x12, 0x02),
+            ChipWrite(2000, "ym2610", 0, 0x13, 0x00),
+            ChipWrite(2000, "ym2610", 0, 0x14, 0x03),
+            ChipWrite(2000, "ym2610", 0, 0x15, 0x00),
+            ChipWrite(2000, "ym2610", 0, 0x19, 0x00),
+            ChipWrite(2000, "ym2610", 0, 0x1A, 0x00),
+            ChipWrite(2000, "ym2610", 0, 0x1B, 0x00),
+            ChipWrite(2000, "ym2610", 0, 0x10, 0x80),
+        ]
+        _a, b, _w = collect_ym2610_adpcm(_vgm(writes, rom), rom)
+        self.assertEqual(b, [])
+
 
 class TestYm2610Writer(unittest.TestCase):
     def _song(self, b: bool = True):

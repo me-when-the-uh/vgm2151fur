@@ -458,6 +458,19 @@ class TestDeltaTCollector(unittest.TestCase):
         self.assertIn((600, 90), h.vol_pts)
         self.assertIn((701, 0x8000), h.rate_pts)
 
+    def test_zero_delta_n_ends_the_note(self):
+        vgm = self._play(
+            t=100, start=0x200, end=0xFFF, rate=0x4000,
+            extra=[
+                ChipWrite(600, "ym2608", 0, 0x109, 0x00),
+                ChipWrite(602, "ym2608", 0, 0x10A, 0x00),
+            ],
+        )
+        smp, _w = collect_ym2608_delta_t(vgm, self.ROM)
+        h = smp[0].hits[0]
+        self.assertEqual(h.end_time, 602)
+        self.assertEqual(h.rate_pts, [])
+
     def test_no_data_block_is_reported(self):
         vgm = self._play(t=100, start=0x200, end=0x3FF, rate=0x4000)
         _smp, warn = collect_ym2608_delta_t(vgm, b"")

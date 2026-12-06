@@ -529,6 +529,19 @@ def collect_ym2610_adpcm(
 
         b_st.write(reg, val)
         hit = b_active.get(w.chip_id)
+        if (
+            hit is not None and r in (0x19, 0x1A)
+            and b_st.b_freq == 0
+            and w.sample - hit.sample_time > 64
+            and not rate_hi_follows(wi, w.chip_id, w.sample)
+        ):
+            # Delta-N 0 stops the decoder from stepping, which is how these
+            # drivers mute the voice (level first, then both rate bytes).
+            # A zero inside the key-on window, or a low byte a high byte
+            # follows, is just the driver loading the rate in two writes.
+            hit.end_time = w.sample
+            b_active.pop(w.chip_id, None)
+            continue
         if hit is not None:
             dt = w.sample - hit.sample_time
             if 0 <= dt <= 64:
@@ -612,6 +625,10 @@ def collect_ym2610_adpcm(
             if isinstance(hit, AdpcmBHit):
                 hit.rate_pts = [pt for pt in hit.rate_pts if pt[0] < t]
             break
+
+    # A key-on left at delta-N 0 never steps the decoder, so it is silent:
+    # drivers use it as a placeholder and there is no pitch to export.
+    b_hits = [hit for hit in b_hits if hit.rate]
 
     a_samples: dict[tuple[int, int, int], AdpcmASample] = {}
     if rom:
