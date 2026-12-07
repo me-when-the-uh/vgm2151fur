@@ -94,7 +94,7 @@ def _banner(state: dict) -> str:
         "  6  report     analysis, nothing written",
         "  7  condense   write copies of tracks with 1x..4x lower BPM",
         "  8  gui        the same tools in a browser page",
-        _TONE.dim("  paste a path, or a number.  m menu, q quit, Ctrl+C quit"),
+        _TONE.dim("  paste a path, or a number.  m redraw, q quit, Ctrl+C quit"),
     ]
     last = state.get("browse_root")
     if last:
@@ -131,14 +131,15 @@ def run_menu(read=input, out=print, *, state_path: Path | None = None) -> int:
         except KeyboardInterrupt:
             out("")
             out("  cancelled")
+            out(_banner(state))
             continue
         except (OSError, ValueError) as exc:
             out(f"  ERROR: {exc}")
+            out(_banner(state))
             continue
         if result == "quit":
             return 0
-        if result == "menu":
-            out(_banner(state))
+        out(_banner(state))
 
 
 def _dispatch(read, out, state, state_path, raw: str, key: str):
@@ -164,6 +165,9 @@ def _dispatch(read, out, state, state_path, raw: str, key: str):
     if key == "8":
         rc = cmd_gui(out, state_path)
         return "menu" if rc == 0 else None
+    if key.isdigit():
+        out("  pick 1..8, paste a path, or q to quit")
+        return None
     return _open_typed_path(read, out, state, state_path, raw)
 
 
@@ -414,6 +418,7 @@ def _browse_packs(read, out, packs, state, state_path, root: Path, *, truncated:
             continue
         if not answer.isdigit() or not 1 <= int(answer) <= len(packs):
             out(f"  pick 1..{len(packs)}")
+            show()
             continue
         pack = packs[int(answer) - 1]
         result = _pack_view(read, out, pack, state, state_path)
@@ -854,7 +859,7 @@ def _open_typed_path(read, out, state, state_path, raw: str):
         if _looks_like_path(raw):
             out(f"  no match for {shown}" if not matches else f"  not found: {shown}")
         else:
-            out("  unknown command. 'm' lists them, or paste a path")
+            out(f"  '{shown}' is not a command. Use a number 1..8, or paste a path")
         return None
     dirs = [p for p in existing if p.is_dir()]
     files = [p for p in existing if p.is_file()]

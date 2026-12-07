@@ -358,7 +358,24 @@ class TestMenu(unittest.TestCase):
     def test_unknown_command_then_quit(self):
         with tempfile.TemporaryDirectory() as tmp:
             log = _run_menu(["nope", "q"], Path(tmp))
-            self.assertIn("unknown command", log)
+            self.assertIn("is not a command", log)
+            self.assertEqual(log.count("1  packs"), 2)
+
+    def test_out_of_range_number_lists_the_menu_again(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            log = _run_menu(["9", "q"], Path(tmp))
+            self.assertIn("pick 1..8", log)
+            self.assertEqual(log.count("1  packs"), 2)
+
+    def test_bad_prompt_value_shows_the_menu_again(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            src = root / "Song.vgm"
+            src.write_bytes(_music_vgm())
+            cli.main(["convert", str(src), "-o", str(root)])
+            log = _run_menu(["3", str(root / "Song.fur"), "1", "oops", "q"], root)
+            self.assertIn("could not convert", log)
+            self.assertEqual(log.count("1  packs"), 2)
 
     def test_paste_quoted_file_converts(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -414,7 +431,7 @@ class TestMenu(unittest.TestCase):
                     state_path=Path(tmp) / "state.json",
                 )
             self.assertEqual(rc, 130)
-            self.assertIn("unknown command", log.getvalue())
+            self.assertIn("is not a command", log.getvalue())
             self.assertIn("quit (Ctrl+C)", log.getvalue())
 
     def test_ctrl_c_in_a_command_returns_to_the_menu(self):
