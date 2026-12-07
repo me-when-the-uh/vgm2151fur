@@ -555,8 +555,8 @@ def cmd_condense(read, out, state, state_path):
     lfo_loop = _ask_lfo_loop(read)
     lossy_samples = _ask_lossy_samples(read)
     verify = _ask(
-        read, "normalize/verify through Furnace? (y/N)", "n"
-    ).lower() in ("y", "yes")
+        read, "normalize/verify through Furnace? (Y/n)", "y"
+    ).lower() in ("y", "yes", "")
     state["lfo_loop"] = lfo_loop
     state["lossy_samples"] = lossy_samples
     rc = _run_variants(
@@ -580,8 +580,8 @@ def _pack_convert(read, out, pack, tracks, default_dir: Path, state, state_path)
     lfo_loop = _ask_lfo_loop(read)
     lossy_samples = _ask_lossy_samples(read)
     verify = _ask(
-        read, "normalize/verify through Furnace? (y/N)", "n"
-    ).lower() in ("y", "yes")
+        read, "normalize/verify through Furnace? (Y/n)", "y"
+    ).lower() in ("y", "yes", "")
     state["lfo_loop"] = lfo_loop
     state["lossy_samples"] = lossy_samples
     _run_convert(
@@ -704,8 +704,8 @@ def cmd_convert_file(read, out, state, state_path):
     lfo_loop = _ask_lfo_loop(read)
     lossy_samples = _ask_lossy_samples(read)
     verify = _ask(
-        read, "normalize/verify through Furnace? (y/N)", "n"
-    ).lower() in ("y", "yes")
+        read, "normalize/verify through Furnace? (Y/n)", "y"
+    ).lower() in ("y", "yes", "")
     state["lfo_loop"] = lfo_loop
     state["lossy_samples"] = lossy_samples
     _save_state(state_path, state)

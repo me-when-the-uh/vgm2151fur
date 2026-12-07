@@ -206,7 +206,7 @@ body.dropping #drophint { display: flex; }
     </fieldset>
     <fieldset><legend>furnace passes</legend>
       <div class="checks">
-        <label><input type="checkbox" id="o_normalize"> normalize (-2.5 dBFS fit)</label>
+        <label><input type="checkbox" id="o_normalize" checked> normalize (-2.5 dBFS fit)</label>
         <label><input type="checkbox" id="o_verify"> verify variants</label>
       </div>
     </fieldset>

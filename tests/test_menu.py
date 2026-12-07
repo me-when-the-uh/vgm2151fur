@@ -601,6 +601,40 @@ class TestSpeedPrompt(unittest.TestCase):
         self.assertEqual(calls[0]["tick_hz"], 120.0)
         self.assertTrue(calls[0]["variants"])
 
+    def test_blank_answer_to_the_fit_prompt_normalizes(self):
+        from unittest import mock
+
+        with tempfile.TemporaryDirectory() as tmp:
+            src = Path(tmp) / "a.vgm"
+            src.write_bytes(_music_vgm())
+            answers = iter([
+                str(src),        # path
+                "",              # output folder (default)
+                "",              # ticks per row (auto)
+                "y",             # optimise -> variants path
+                "n",             # lfo loop
+                "",              # lossy samples
+                "",              # fit prompt, default
+            ])
+            calls: list[dict] = []
+            info = {
+                "dst": str(src.parent / "fur" / "a.fur"), "bytes": 1,
+                "speed": 4, "events": 1, "gain": None, "loop": None,
+                "warnings": [], "variants": [],
+            }
+
+            def fake_convert(files, dest, **kw):
+                calls.append(kw)
+                return iter([(files[0], info, None)])
+
+            with mock.patch.object(menu, "convert_folder", fake_convert):
+                menu.cmd_convert_file(
+                    lambda _prompt: next(answers),
+                    lambda _message: None,
+                    {}, Path(tmp) / "state.json",
+                )
+        self.assertTrue(calls[0]["normalize"])
+
 
 class TestLossySamplesPrompt(unittest.TestCase):
     def test_prompt_defaults_to_no(self):
@@ -683,7 +717,7 @@ class TestLossySamplesPrompt(unittest.TestCase):
 
 
 class TestMenuFurnaceDefault(unittest.TestCase):
-    """The menu must not launch Furnace unless the user asks for it."""
+    """The volume fit is the default; a per-run answer can still turn it off."""
 
     def test_direct_conversion_defaults_to_no_normalize(self):
         from unittest import mock

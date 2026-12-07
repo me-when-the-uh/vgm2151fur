@@ -96,8 +96,8 @@ def normalize_module(data: bytes, *, name: str = "module") -> Normalization | No
         peak = 0.0
         for probe in _PROBES:
             probe_fur.write_bytes(furio.set_master_volume(data, probe))
-            # -loops 0 renders one pass: intro plus one loop body. A second
-            # pass only repeats, and the peak of a repeat is the same peak.
+            # -loops 0 renders an intro plus one loop body. A second pass
+            # only repeats, and the peak of a repeat is the same peak.
             raw = _render_raw_peak(probe_fur, probe_wav)
             peak = raw / probe
             if raw < _CLIPPED:
