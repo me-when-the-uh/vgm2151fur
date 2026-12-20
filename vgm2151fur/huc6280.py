@@ -452,6 +452,17 @@ PCM_MIN_WRITES = 8
 PCM_SPLIT_GAP = 2048
 PCM_MIN_RATE = 4000
 PCM_MAX_RATE = 32000
+# Direct-D/A bodies repeat the same hit with resampling jitter and sometimes
+# at a different scale (driver volume baked into the 5-bit stream).  Compare
+# opening frames after normalizing their mean/RMS, keep the longest body, and
+# fold the scale ratio into each replayed hit's volume.  Furnace interrupts a
+# longer sample when the next short hit triggers, so the shorter fragment can
+# safely reuse the longer body.
+PCM_SIMILAR_FRAMES = 4096
+PCM_SIMILAR_SHIFT = 8
+PCM_SIMILAR_STEP = 4
+PCM_SIMILAR_MAD = 0.16
+PCM_SIMILAR_COARSE = 128
 
 
 @dataclass
@@ -596,6 +607,163 @@ def _split_dda_pauses(
     if cur:
         out.append(cur)
     return out
+
+
+def _direct_shape_values(data: bytes) -> list[int]:
+    """Signed 5-bit steps (-16..15) for shape comparison."""
+    return [(b if b < 128 else b - 256) // 8 for b in data]
+
+
+def _shape_score(
+    xs: list[int], ys: list[int],
+) -> tuple[float, float] | None:
+    """Return (normalized MAD, member/anchor RMS ratio)."""
+    n = len(xs)
+    if n <= 0:
+        return None
+    ma = sum(xs) / n
+    mb = sum(ys) / n
+    va = sum((x - ma) * (x - ma) for x in xs) / n
+    vb = sum((y - mb) * (y - mb) for y in ys) / n
+    if va < 1e-9 or vb < 1e-9:
+        if va < 1e-9 and vb < 1e-9:
+            return 0.0, 1.0
+        return None
+    rmsa = math.sqrt(va)
+    rmsb = math.sqrt(vb)
+    mad = sum(
+        abs((x - ma) / rmsa - (y - mb) / rmsb)
+        for x, y in zip(xs, ys)
+    ) / n
+    return mad, rmsa / rmsb
+
+
+def _overlap_at_shift(la: int, lb: int, shift: int) -> int:
+    if shift >= 0:
+        return max(0, min(la - shift, lb))
+    return max(0, min(la, lb + shift))
+
+
+def _shape_score_at_shift(
+    a: list[int], b: list[int], shift: int, n_used: int,
+) -> tuple[float, float] | None:
+    if shift >= 0:
+        aa = a[shift:shift + n_used]
+        bb = b[:n_used]
+    else:
+        aa = a[:n_used]
+        bb = b[-shift:-shift + n_used]
+    return _shape_score(
+        aa[::PCM_SIMILAR_STEP], bb[::PCM_SIMILAR_STEP],
+    )
+
+
+def _coarse_direct_score(a: list[int], b: list[int], limit: int) -> float:
+    la = len(a)
+    lb = len(b)
+    clim = min(limit, PCM_SIMILAR_COARSE)
+    best = 99.0
+    for shift in range(-PCM_SIMILAR_SHIFT, PCM_SIMILAR_SHIFT + 1):
+        n = min(_overlap_at_shift(la, lb, shift), clim)
+        if n <= PCM_SIMILAR_STEP:
+            continue
+        score = _shape_score_at_shift(a, b, shift, n)
+        if score is not None and score[0] < best:
+            best = score[0]
+    return best
+
+
+def _best_direct_similarity(
+    a: list[int], b: list[int], limit: int,
+) -> tuple[float, float] | None:
+    la = len(a)
+    lb = len(b)
+    short = min(la, lb)
+    min_overlap = max(1, short // 2)
+    best: tuple[float, float] | None = None
+    for shift in range(-PCM_SIMILAR_SHIFT, PCM_SIMILAR_SHIFT + 1):
+        n = min(_overlap_at_shift(la, lb, shift), limit)
+        if n <= 0 or n < min_overlap:
+            continue
+        score = _shape_score_at_shift(a, b, shift, n)
+        if score is None:
+            continue
+        if best is None or score[0] < best[0]:
+            best = score
+        if best[0] <= PCM_SIMILAR_MAD:
+            break
+    return best
+
+
+def _share_similar_direct_samples(
+    samples: list[Huc6280PcmSample],
+    hits: list[Huc6280PcmHit],
+    stream_count: int,
+) -> None:
+    """Keep the longest of each similar body and fold its scale into volume."""
+    n_direct = len(samples) - stream_count
+    if n_direct < 2:
+        return
+    direct = samples[stream_count:]
+    vals = [_direct_shape_values(smp.data) for smp in direct]
+    rates = [smp.rate for smp in direct]
+    order = sorted(
+        range(n_direct), key=lambda i: len(vals[i]), reverse=True,
+    )
+    anchors: list[int] = []
+    rep = list(range(n_direct))
+    gains = [1.0] * n_direct
+    for i in order:
+        limit = min(len(vals[i]), PCM_SIMILAR_FRAMES)
+        matched = None
+        info: tuple[float, float] | None = None
+        for anchor in anchors:
+            if rates[anchor] != rates[i]:
+                continue
+            if limit > PCM_SIMILAR_COARSE:
+                coarse = _coarse_direct_score(vals[i], vals[anchor], limit)
+                if coarse > max(PCM_SIMILAR_MAD * 2.0, PCM_SIMILAR_MAD + 0.2):
+                    continue
+            score = _best_direct_similarity(vals[i], vals[anchor], limit)
+            if score is not None and score[0] <= PCM_SIMILAR_MAD:
+                matched = anchor
+                info = score
+                break
+        if matched is None:
+            anchors.append(i)
+        else:
+            rep[i] = matched
+            gains[i] = info[1] if info is not None else 1.0
+
+    kept = sorted(anchors)
+    if len(kept) == n_direct:
+        return
+    new_index = {old: stream_count + pos for pos, old in enumerate(kept)}
+    new_samples = samples[:stream_count]
+    for old in kept:
+        smp = samples[stream_count + old]
+        gl = len(new_samples)
+        new_samples.append(Huc6280PcmSample(
+            name=f"HuC6280 PCM {gl:02d}",
+            data=smp.data,
+            rate=smp.rate,
+            loop=smp.loop,
+            start=smp.start,
+            end=smp.end,
+            sample_map=smp.sample_map,
+        ))
+    for hit in hits:
+        if not hit.sample_map:
+            continue
+        old_local = hit.sample_index - stream_count
+        if old_local < 0 or old_local >= n_direct:
+            continue
+        target = rep[old_local]
+        hit.sample_index = new_index[target]
+        gain = gains[old_local]
+        if gain != 1.0:
+            hit.vol = max(0, min(31, int(round(hit.vol * gain))))
+    samples[:] = new_samples
 
 
 def _collect_direct_dda(
@@ -836,5 +1004,7 @@ def collect_huc6280_pcm(
                     "block or bank data; those samples are silent"
                 )
 
+    stream_count = len(samples)
     hits.extend(_collect_direct_dda(vgm, add_sample))
+    _share_similar_direct_samples(samples, hits, stream_count)
     return samples, hits, warnings

@@ -500,6 +500,47 @@ class TestHuc6280Pcm(unittest.TestCase):
         self.assertEqual(mod.chips, [CHIP_PCE])
         self.assertEqual(len(mod.samples), 1)
 
+    def test_similar_direct_dda_bodies_keep_longest_and_scale_volume(self):
+        # The same attack can be cut short and/or streamed at half amplitude.
+        # Keep the longer body, map the shorter hit to it, and lower that
+        # hit's volume by the measured amplitude ratio.
+        step = 44100.0 / 7000.0
+        writes = [
+            _w(0, 0x01, 0xFF),
+            _w(0, 0x00, 5),
+            _w(0, 0x05, 0xFF),
+        ]
+
+        def add_hit(start: int, n: int, amp: int) -> None:
+            writes.extend([
+                _w(start, 0x04, 0x5F),
+                _w(start, 0x06, 0x00),
+                _w(start, 0x04, 0xDF),
+            ])
+            for i in range(n):
+                level = 16 + (amp if (i // 8) % 2 == 0 else -amp)
+                writes.append(_w(int(round(start + i * step)), 0x06, level))
+            writes.append(_w(int(round(start + n * step)), 0x04, 0x00))
+
+        add_hit(0, 200, 12)
+        add_hit(10000, 100, 6)
+
+        vgm = _vgm(writes, huc6280_clock=3579545)
+        samples, hits, warn = collect_huc6280_pcm(vgm)
+        self.assertEqual(warn, [])
+        self.assertEqual(len(samples), 1)
+        self.assertGreaterEqual(len(samples[0].data), 190)
+        self.assertEqual(len(hits), 2)
+        self.assertEqual([h.sample_index for h in hits], [0, 0])
+        self.assertEqual([h.vol for h in hits], [31, 16])
+
+        song = analyze(vgm)
+        self.assertEqual(song.huc6280_pcm_count, 2)
+        self.assertEqual(len(song.huc6280_pcm_samples), 1)
+        pcm_notes = [e for e in song.events if e.on and e.pcm]
+        self.assertEqual([e.vol for e in pcm_notes], [31, 16])
+        self.assertEqual([e.note for e in pcm_notes], [60, 60])
+
 
 if __name__ == "__main__":
     unittest.main()
