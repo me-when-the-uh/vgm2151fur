@@ -457,6 +457,49 @@ class TestHuc6280Pcm(unittest.TestCase):
         pcm_notes = [e for e in song.events if e.on and e.pcm and e.note == 108]
         self.assertEqual(len(pcm_notes), 1)
 
+    def test_direct_dda_writes_become_sample_map_note(self):
+        # A driver streams 5-bit PCM by toggling enable in DDA mode and
+        # rewriting register 6 at timer rate, the PC Engine equivalent of the
+        # NES $4011 / SSG volume DAC. No DAC-stream block is present.
+        step = 44100.0 / 7000.0
+        writes = [
+            _w(0, 0x01, 0xFF),
+            _w(0, 0x00, 5),
+            _w(0, 0x05, 0xFF),
+            _w(0, 0x04, 0x5F),   # DDA select, channel disabled
+            _w(0, 0x06, 0x00),
+            _w(0, 0x04, 0xDF),   # enable + DDA + full volume
+        ]
+        for i in range(100):
+            level = 31 if (i // 8) % 2 == 0 else 0
+            writes.append(_w(int(round(i * step)), 0x06, level))
+        writes.append(_w(int(round(101 * step)), 0x04, 0x00))
+
+        vgm = _vgm(writes, huc6280_clock=3579545)
+        tones, _offs, _waves, _warn = collect_huc6280(vgm)
+        self.assertEqual(tones, [])
+        samples, hits, warn = collect_huc6280_pcm(vgm)
+        self.assertEqual(warn, [])
+        self.assertEqual(len(samples), 1)
+        self.assertEqual(len(hits), 1)
+        self.assertTrue(samples[0].sample_map)
+        self.assertAlmostEqual(samples[0].rate, 7000, delta=10)
+        self.assertEqual(hits[0].voice, 5)
+        self.assertGreaterEqual(len(samples[0].data), 90)
+        self.assertEqual(samples[0].data[0], _dda_to_s8(bytes([31]))[0])
+        self.assertEqual(samples[0].data[-1], _dda_to_s8(bytes([31]))[0])
+
+        song = analyze(vgm)
+        self.assertEqual(song.huc6280_pcm_count, 1)
+        self.assertEqual(song.huc6280_count, 0)
+        pcm_notes = [e for e in song.events if e.on and e.pcm]
+        self.assertEqual(len(pcm_notes), 1)
+        self.assertEqual(pcm_notes[0].note, 60)
+        data = write_fur(song, include_pcm=True, include_fm=False)
+        mod = parse_fur(data)
+        self.assertEqual(mod.chips, [CHIP_PCE])
+        self.assertEqual(len(mod.samples), 1)
+
 
 if __name__ == "__main__":
     unittest.main()

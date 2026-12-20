@@ -41,7 +41,7 @@ from collections import Counter
 from dataclasses import dataclass, field
 
 from vgm2151fur.pitch import furnace_period_note
-from vgm2151fur.vgm import STREAM_C6280, VgmFile
+from vgm2151fur.vgm import STREAM_C6280, VGM_RATE, VgmFile
 
 HUC6280_CHANNELS = 6
 HUC6280_WAVE_LEN = 32
@@ -248,6 +248,9 @@ def collect_huc6280(
 
     def _on(st: dict, voice: int) -> bool:
         control = st["control"][voice]
+        # Direct-D/A mode is a 5-bit PCM stream, not a wavetable gate.
+        if control & CTRL_DDA:
+            return False
         return bool(control & CTRL_ENABLE) and (control & CTRL_VOLUME) > 0
 
     def open_gate(st: dict, cid: int, voice: int, t: int) -> None:
@@ -443,6 +446,14 @@ def collect_huc6280(
 # ---------------------------------------------------------------------------
 # Direct-D/A PCM (DAC stream control 0x90-0x95 and direct 0x06 writes)
 
+PCM_MAX_GAP = 64
+PCM_MAX_MEDIAN_DT = 16
+PCM_MIN_WRITES = 8
+PCM_SPLIT_GAP = 2048
+PCM_MIN_RATE = 4000
+PCM_MAX_RATE = 32000
+
+
 @dataclass
 class Huc6280PcmSample:
     """One 8-bit body converted from a stream of 5-bit DDA levels."""
@@ -453,6 +464,8 @@ class Huc6280PcmSample:
     loop: bool = False
     start: int = 0
     end: int = 0
+    # Direct 0x06 streams group 120 bodies into a DIV_INS_AMIGA sample map.
+    sample_map: bool = False
 
 
 @dataclass
@@ -466,6 +479,23 @@ class Huc6280PcmHit:
     # times on the faceball rip, so it is the note's pitch, not a fixed
     # per-body property.
     rate: int = 0
+    # Direct-D/A hits carry the control-volume/balance level as an effective
+    # PCE volume (0-31) and 08xy pan; DAC-stream plays have no register state.
+    vol: int = 31
+    pan: int = 0
+    no_pan: bool = True
+    sample_map: bool = False
+
+
+@dataclass
+class _DdaSegment:
+    chip_id: int
+    voice: int
+    start: int
+    vol: int
+    balance: int
+    points: list[tuple[int, int]] = field(default_factory=list)
+    end: int = 0
 
 
 def _dda_to_s8(body: bytes) -> bytes:
@@ -500,39 +530,249 @@ def _pcm_body(
     return body, play.loop
 
 
+def _direct_dda_rate(pieces: list[list[tuple[int, int]]]) -> int:
+    """Playback rate shared by one voice's direct 0x06 writes.
+
+    VGM sample timestamps quantize a fixed timer period to adjacent integer
+    gaps (6/7 here), so the median gap rounds the rate noticeably sharp.  The
+    modal gap identifies the normal cadence; averaging the small cluster
+    around it recovers the true average interval while ignoring stalls.
+    """
+    gaps: list[int] = []
+    for points in pieces:
+        for i in range(len(points) - 1):
+            gap = points[i + 1][0] - points[i][0]
+            if 0 < gap <= PCM_MAX_GAP:
+                gaps.append(gap)
+    if not gaps:
+        return 0
+    counts = Counter(gaps)
+    mode, _n = max(counts.items(), key=lambda item: (item[1], -item[0]))
+    if mode > PCM_MAX_MEDIAN_DT:
+        return 0
+    core = [g for g in gaps if mode - 1 <= g <= mode + 2]
+    if not core:
+        core = gaps
+    mean = sum(core) / len(core)
+    if mean <= 0:
+        return 0
+    rate = int(round(VGM_RATE / mean))
+    return max(PCM_MIN_RATE, min(PCM_MAX_RATE, rate))
+
+
+def _resample_dda(points: list[tuple[int, int]], rate: int) -> bytes:
+    """Sample-and-hold the 5-bit DDA register on a uniform timeline."""
+    t0 = points[0][0]
+    t1 = points[-1][0]
+    span = max(1, t1 - t0)
+    frames = max(1, int(round(span * rate / VGM_RATE)) + 1)
+    out = bytearray(frames)
+    i = 0
+    cur = points[0][1]
+    step = VGM_RATE / rate
+    for k in range(frames):
+        t = t0 + k * step
+        while i + 1 < len(points) and points[i + 1][0] <= t:
+            i += 1
+            cur = points[i][1]
+        out[k] = cur
+    return bytes(out)
+
+
+def _split_dda_pauses(
+    points: list[tuple[int, int]],
+) -> list[list[tuple[int, int]]]:
+    """Split a direct stream at pauses long enough to be a new sample."""
+    out: list[list[tuple[int, int]]] = []
+    cur: list[tuple[int, int]] = []
+    prev = None
+    for point in points:
+        if prev is not None and point[0] - prev > PCM_SPLIT_GAP:
+            if cur:
+                out.append(cur)
+            cur = []
+        cur.append(point)
+        prev = point[0]
+    if cur:
+        out.append(cur)
+    return out
+
+
+def _collect_direct_dda(
+    vgm: VgmFile,
+    add_sample,
+) -> list[Huc6280PcmHit]:
+    """Collect direct reg 0x06 writes made in register-0x04 DDA mode."""
+    state: dict[int, dict] = {}
+    segments: list[_DdaSegment] = []
+
+    def close_segment(st: dict, voice: int, t: int) -> None:
+        seg = st["active"][voice]
+        if seg is not None:
+            seg.end = t
+            if seg.points:
+                segments.append(seg)
+            st["active"][voice] = None
+
+    for w in vgm.writes:
+        if w.chip != "huc6280":
+            continue
+        cid = w.chip_id
+        st = state.get(cid)
+        if st is None:
+            st = {
+                "select": 0,
+                "control": [0] * HUC6280_CHANNELS,
+                "balance": [0] * HUC6280_CHANNELS,
+                "dda": [0] * HUC6280_CHANNELS,
+                "active": [None] * HUC6280_CHANNELS,
+            }
+            state[cid] = st
+        reg = w.reg & 0x7F
+        val = w.val & 0xFF
+        t = w.sample
+        if reg == REG_SELECT:
+            st["select"] = val & 0x07
+            continue
+        if reg in (REG_GLOBAL_BALANCE, REG_LFO_FREQ, REG_LFO_CTRL):
+            continue
+        voice = st["select"]
+        if voice >= HUC6280_CHANNELS:
+            continue
+        if reg == REG_CTRL:
+            old = st["control"][voice]
+            old_on = (
+                (old & (CTRL_ENABLE | CTRL_DDA))
+                == (CTRL_ENABLE | CTRL_DDA)
+                and (old & CTRL_VOLUME) > 0
+            )
+            new_on = (
+                (val & (CTRL_ENABLE | CTRL_DDA))
+                == (CTRL_ENABLE | CTRL_DDA)
+                and (val & CTRL_VOLUME) > 0
+            )
+            if old_on and not new_on:
+                close_segment(st, voice, t)
+            elif new_on and not old_on:
+                if st["active"][voice] is not None:
+                    close_segment(st, voice, t)
+                seg = _DdaSegment(
+                    chip_id=cid,
+                    voice=voice,
+                    start=t,
+                    vol=val & CTRL_VOLUME,
+                    balance=st["balance"][voice],
+                )
+                # The DDA register keeps its previous level until a 0x06
+                # write arrives; include it so a delayed first write is
+                # still timed correctly.
+                seg.points.append((t, st["dda"][voice]))
+                st["active"][voice] = seg
+            st["control"][voice] = val
+        elif reg == REG_CH_BALANCE:
+            st["balance"][voice] = val
+        elif reg == REG_WAVE:
+            ctrl = st["control"][voice]
+            if not (ctrl & CTRL_DDA):
+                continue
+            level = val & 0x1F
+            st["dda"][voice] = level
+            on = (
+                (ctrl & (CTRL_ENABLE | CTRL_DDA))
+                == (CTRL_ENABLE | CTRL_DDA)
+                and (ctrl & CTRL_VOLUME) > 0
+            )
+            if not on:
+                continue
+            seg = st["active"][voice]
+            if seg is None:
+                seg = _DdaSegment(
+                    chip_id=cid,
+                    voice=voice,
+                    start=t,
+                    vol=ctrl & CTRL_VOLUME,
+                    balance=st["balance"][voice],
+                )
+                st["active"][voice] = seg
+            if seg.points and seg.points[-1][0] == t:
+                seg.points[-1] = (t, level)
+            else:
+                seg.points.append((t, level))
+
+    for st in state.values():
+        for voice in range(HUC6280_CHANNELS):
+            close_segment(st, voice, 0)
+    segments.sort(key=lambda seg: (seg.start, seg.chip_id, seg.voice))
+
+    candidates: list[tuple[_DdaSegment, list[tuple[int, int]], int]] = []
+    by_voice: dict[tuple[int, int], list[list[tuple[int, int]]]] = {}
+    for seg in segments:
+        pieces = _split_dda_pauses(seg.points)
+        for i, piece in enumerate(pieces):
+            if len(piece) < PCM_MIN_WRITES:
+                continue
+            if not _direct_dda_rate([piece]):
+                continue
+            end = pieces[i + 1][0][0] if i + 1 < len(pieces) else seg.end
+            candidates.append((seg, piece, end))
+            by_voice.setdefault((seg.chip_id, seg.voice), []).append(piece)
+
+    rates: dict[tuple[int, int], int] = {}
+    for key, pieces in by_voice.items():
+        rate = _direct_dda_rate(pieces)
+        if rate:
+            rates[key] = rate
+
+    hits: list[Huc6280PcmHit] = []
+    for seg, piece, end in candidates:
+        rate = rates.get((seg.chip_id, seg.voice), 0)
+        if rate <= 0:
+            continue
+        data = _dda_to_s8(_resample_dda(piece, rate))
+        if not data:
+            continue
+        idx = add_sample(
+            data, rate, False, piece[0][0], end,
+            sample_map=True,
+            key=(data, False, True, rate),
+        )
+        vol, pan = pce_effective(seg.vol, seg.balance)
+        hits.append(Huc6280PcmHit(
+            sample_time=piece[0][0],
+            end_time=end,
+            sample_index=idx,
+            voice=seg.voice,
+            chip_id=seg.chip_id,
+            rate=rate,
+            vol=vol,
+            pan=pan,
+            no_pan=False,
+            sample_map=True,
+        ))
+    return hits
+
+
 def collect_huc6280_pcm(
     vgm: VgmFile,
 ) -> tuple[list[Huc6280PcmSample], list[Huc6280PcmHit], list[str]]:
-    """DAC-stream PCM plays (0x93 offset/length, 0x95 whole-block)."""
+    """DAC-stream plays (0x90-0x95) and direct 0x06 DDA writes."""
     warnings: list[str] = []
     samples: list[Huc6280PcmSample] = []
     hits: list[Huc6280PcmHit] = []
-    plays = [
-        p for p in getattr(vgm, "dac_stream_plays", ())
-        if p.chip_type == STREAM_C6280
-    ]
-    if not plays:
-        return samples, hits, warnings
-    readable = bool(getattr(vgm, "huc6280_pcm", b"")) or bool(
-        getattr(vgm, "huc6280_pcm_blocks", ())
-    )
-    if not readable:
-        warnings.append(
-            f"{len(plays)} HuC6280 DAC stream play(s) but no type-0x05 PCM "
-            "data block; those samples are silent"
-        )
-        return samples, hits, warnings
+    by_data: dict[tuple, int] = {}
 
-    by_data: dict[tuple[bytes, bool], int] = {}
-    unreadable = 0
-    for play in plays:
-        got = _pcm_body(play, vgm)
-        if got is None or not got[0]:
-            unreadable += 1
-            continue
-        body, loop = got
-        data = _dda_to_s8(body)
-        key = (data, loop)
+    def add_sample(
+        data: bytes,
+        rate: int,
+        loop: bool,
+        start: int,
+        end: int,
+        *,
+        sample_map: bool = False,
+        key: tuple | None = None,
+    ) -> int:
+        if key is None:
+            key = (data, loop)
         idx = by_data.get(key)
         if idx is None:
             idx = len(samples)
@@ -540,30 +780,61 @@ def collect_huc6280_pcm(
             samples.append(Huc6280PcmSample(
                 name=f"HuC6280 PCM {idx:02d}",
                 data=data,
-                rate=max(1, play.rate or 16000),
+                rate=rate,
                 loop=loop,
-                start=play.sample,
-                end=play.stop_sample or 0,
+                start=start,
+                end=end,
+                sample_map=sample_map,
             ))
-        voice = (play.port if play.port is not None else play.stream) & 0x07
-        if voice >= HUC6280_CHANNELS:
-            voice = 0
-        end = play.stop_sample
-        if not end and play.length > 0 and play.rate > 0:
-            end = play.sample + int(round(
-                (len(body) / play.rate) * 44100
-            ))
-        hits.append(Huc6280PcmHit(
-            sample_time=play.sample,
-            end_time=end or 0,
-            sample_index=idx,
-            voice=voice,
-            chip_id=play.chip_id,
-            rate=max(1, play.rate or 16000),
-        ))
-    if unreadable:
-        warnings.append(
-            f"{unreadable} HuC6280 DAC stream play(s) point at missing block "
-            "or bank data; those samples are silent"
+        return idx
+
+    plays = [
+        p for p in getattr(vgm, "dac_stream_plays", ())
+        if p.chip_type == STREAM_C6280
+    ]
+    if plays:
+        readable = bool(getattr(vgm, "huc6280_pcm", b"")) or bool(
+            getattr(vgm, "huc6280_pcm_blocks", ())
         )
+        if not readable:
+            warnings.append(
+                f"{len(plays)} HuC6280 DAC stream play(s) but no type-0x05 "
+                "PCM data block; those samples are silent"
+            )
+        else:
+            unreadable = 0
+            for play in plays:
+                got = _pcm_body(play, vgm)
+                if got is None or not got[0]:
+                    unreadable += 1
+                    continue
+                body, loop = got
+                data = _dda_to_s8(body)
+                rate = max(1, play.rate or 16000)
+                idx = add_sample(data, rate, loop, play.sample, play.stop_sample or 0)
+                voice = (
+                    (play.port if play.port is not None else play.stream) & 0x07
+                )
+                if voice >= HUC6280_CHANNELS:
+                    voice = 0
+                end = play.stop_sample
+                if not end and play.length > 0 and play.rate > 0:
+                    end = play.sample + int(round(
+                        (len(body) / play.rate) * VGM_RATE
+                    ))
+                hits.append(Huc6280PcmHit(
+                    sample_time=play.sample,
+                    end_time=end or 0,
+                    sample_index=idx,
+                    voice=voice,
+                    chip_id=play.chip_id,
+                    rate=rate,
+                ))
+            if unreadable:
+                warnings.append(
+                    f"{unreadable} HuC6280 DAC stream play(s) point at missing "
+                    "block or bank data; those samples are silent"
+                )
+
+    hits.extend(_collect_direct_dda(vgm, add_sample))
     return samples, hits, warnings

@@ -5113,6 +5113,11 @@ def write_fur(
     huc6280_waves = list(getattr(song, "huc6280_waves", ()) or ())
     huc6280_specs = list(getattr(song, "huc6280_ins", ()) or ())
     huc6280_pcm_smps = list(getattr(song, "huc6280_pcm_samples", ()) or ())
+    n_huc_stream_smps = sum(
+        1 for smp in huc6280_pcm_smps
+        if not getattr(smp, "sample_map", False)
+    )
+    n_huc_map_smps = len(huc6280_pcm_smps) - n_huc_stream_smps
     gb_ids = list(getattr(song, "gb_ids", ()) or ())
     gb_waves = list(getattr(song, "gb_waves", ()) or ())
     gb_specs = list(getattr(song, "gb_ins", ()) or ())
@@ -5160,7 +5165,9 @@ def write_fur(
     n_qsound = 19 * len(qsound_ids)
     n_nes_dpcm_ins = len(nes_dpcm_smps)
     n_nes_pcm_ins = (len(nes_pcm_smps) + 119) // 120
-    n_huc6280_pcm_ins = len(huc6280_pcm_smps)
+    n_huc6280_pcm_ins = (
+        n_huc_stream_smps + (n_huc_map_smps + 119) // 120
+    )
     # NES DPCM (1-bit) and direct-DAC (8-bit) bodies follow the SSG PCM group.
     nes_dpcm_smp_base = ssg_pcm_smp_base + len(ssg_pcm_smps)
     nes_pcm_smp_base = nes_dpcm_smp_base + len(nes_dpcm_smps)
@@ -6498,11 +6505,22 @@ def write_fur(
         _write_ins_sample_map(
             b, f"NES PCM {group + 1}", 0, maps, INS_C352, flags=0x03,
         )
-    for i, smp in enumerate(huc6280_pcm_smps):
+    for i, smp in enumerate(huc6280_pcm_smps[:n_huc_stream_smps]):
         ins_ptrs.append(len(b))
         # Note 108 (C-4) plays the 8-bit DDA body at its stored rate.
         _write_ins_pcm(
             b, f"HuC6280 PCM {i:02d}", huc6280_pcm_smp_base + i, INS_C352,
+        )
+    for group in range((n_huc_map_smps + 119) // 120):
+        ins_ptrs.append(len(b))
+        first = group * 120
+        maps = [
+            huc6280_pcm_smp_base + n_huc_stream_smps + first + slot
+            for slot in range(min(120, n_huc_map_smps - first))
+        ]
+        _write_ins_sample_map(
+            b, f"HuC6280 PCM {group + 1:02d}", 0, maps, INS_C352,
+            flags=0x03,
         )
     for i, smp in enumerate(ymz_smps):
         ins_ptrs.append(len(b))

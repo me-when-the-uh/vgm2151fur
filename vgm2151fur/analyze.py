@@ -12668,7 +12668,13 @@ def analyze(
     else:
         huc_pcm_samples, huc_pcm_hits = [], []
     warnings.extend(huc_warn)
-    n_huc6280_pcm_ins = len(huc_pcm_samples)
+    n_huc_stream_pcm = sum(
+        1 for smp in huc_pcm_samples if not getattr(smp, "sample_map", False)
+    )
+    n_huc_map_pcm = len(huc_pcm_samples) - n_huc_stream_pcm
+    n_huc6280_pcm_ins = (
+        n_huc_stream_pcm + (n_huc_map_pcm + 119) // 120
+    )
     huc6280_clock = vgm.huc6280_clock or HUC6280_DEFAULT_CLOCK
     huc_cids = sorted(
         {n.hit.chip_id for n in huc_notes}
@@ -12917,22 +12923,33 @@ def analyze(
                 sample=off.sample_time, ch=base + off.voice, on=False,
                 note=180, ins=-1, vol=-1, e5=0x80, pan=0,
             ))
-        # Direct-D/A stream bodies: note 108 plays an 8-bit sample at its
-        # stored rate from a DIV_INS_AMIGA instrument.
+        # Direct-D/A bodies: DAC-stream plays keep one instrument per body
+        # at note 108 (or a pitch-adjusted note/E5); direct 0x06 streams
+        # share 120-slot sample-map instruments selected by note 60+slot.
         for hit in huc_pcm_hits:
             base = huc_at.get(hit.chip_id, huc_base)
             ref = (
                 huc_pcm_samples[hit.sample_index].rate
                 if 0 <= hit.sample_index < len(huc_pcm_samples) else 0
             )
-            note, e5 = _pcm_rate_note(hit.rate or ref, ref)
+            if getattr(hit, "sample_map", False):
+                local = max(0, hit.sample_index - n_huc_stream_pcm)
+                note = 60 + (local % 120)
+                e5 = 0x80
+            else:
+                note, e5 = _pcm_rate_note(hit.rate or ref, ref)
             ev = NoteEvent(
                 sample=hit.sample_time, ch=base + hit.voice, on=True,
-                note=note, ins=-1, vol=31, e5=e5, pan=0,
-                end=hit.end_time, no_pan=True, pcm=True,
+                note=note, ins=-1, vol=hit.vol, e5=e5, pan=hit.pan,
+                end=hit.end_time, no_pan=hit.no_pan, pcm=True,
             )
             events.append(ev)
             huc6280_pcm_events.append((ev, hit.sample_index))
+            if hit.end_time and hit.end_time > hit.sample_time:
+                events.append(NoteEvent(
+                    sample=hit.end_time, ch=base + hit.voice, on=False,
+                    note=180, ins=-1, vol=-1, e5=0x80, pan=0, pcm=True,
+                ))
         huc6280_pcm_count = len(huc_pcm_hits)
 
     # Game Boy DMG: two pulse voices, the wavetable voice and noise, in that
@@ -13939,8 +13956,8 @@ def analyze(
     tone_ins_base += n_nes_dpcm_ins
     nes_pcm_ins_base = tone_ins_base
     tone_ins_base += n_nes_pcm_ins
-    # HuC6280 direct-D/A bodies are plain 8-bit sample instruments after the
-    # NES group.
+    # HuC6280 direct-D/A bodies follow the NES group: DAC-stream plays use
+    # one instrument each, direct 0x06 streams share 120-slot sample maps.
     huc6280_pcm_ins_base = tone_ins_base
     tone_ins_base += n_huc6280_pcm_ins
     # YMZ280B bodies come last among the sample instruments, just before the
@@ -14456,9 +14473,16 @@ def analyze(
         ev.ins = nes_dpcm_ins_base + idx
     for ev, idx in nes_pcm_events:
         ev.ins = nes_pcm_ins_base + idx // NES_PCM_MAP_SLOTS
-    # HuC6280 direct-D/A bodies follow the NES sample group.
+    # HuC6280 direct-D/A bodies follow the NES sample group. DAC-stream
+    # bodies keep one instrument each; direct bodies share 120-slot maps.
     for ev, idx in huc6280_pcm_events:
-        ev.ins = huc6280_pcm_ins_base + idx
+        if idx < n_huc_stream_pcm:
+            ev.ins = huc6280_pcm_ins_base + idx
+        else:
+            local = idx - n_huc_stream_pcm
+            ev.ins = (
+                huc6280_pcm_ins_base + n_huc_stream_pcm + local // 120
+            )
     # The final FM instrument count may include OPL operator-level or pitch
     # copies added after the tone bases were first computed.  The YMZ events
     # were placeholders until now, so recompute their base against the final
